@@ -33,8 +33,6 @@ ChapterForge is a library and CLI to mux chapters (text and optional images) int
 - [Minimal C++ usage (CLI equivalent)](#minimal-c-usage-cli-equivalent)
 - [Tests & Dependencies](#tests-dependencies)
 - [Contributing](#contributing)
-- [Advanced Usage](#advanced-usage)
-  - [Objective-C++ Example](#objective-c-example)
 - [Disclaimer](#disclaimer)
 <!-- TOC END -->
 
@@ -445,6 +443,12 @@ Note: When reading, missing fields are left empty rather than synthesized (e.g.,
 will have an empty URL sample and no `url`/`url_text` keys in the exported JSON).
 
 ## Tests & Dependencies
+
+ChapterForge is deliberately built without any further dependencies to prevent licensing issues in my
+own products. That has its downsides - chances of incompatibilities are vastly increased when compared
+to proven, third party components.
+
+We do optionally use a plethora of third party tools for testing and test content production.
 
 Quick run:
 ```bash
