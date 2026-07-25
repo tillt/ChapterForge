@@ -33,8 +33,6 @@ ChapterForge is a library and CLI to mux chapters (text and optional images) int
 - [Minimal C++ usage (CLI equivalent)](#minimal-c-usage-cli-equivalent)
 - [Tests & Dependencies](#tests-dependencies)
 - [Contributing](#contributing)
-- [Advanced Usage](#advanced-usage)
-  - [Objective-C++ Example](#objective-c-example)
 - [Disclaimer](#disclaimer)
 <!-- TOC END -->
 
