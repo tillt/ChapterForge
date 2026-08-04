@@ -6,7 +6,7 @@
 [![Docs](https://img.shields.io/badge/docs-Doxygen-blueviolet.svg)](https://tillt.github.io/ChapterForge/)
 [![Homebrew](https://img.shields.io/badge/homebrew-tap-181717.svg)](#macos-homebrew)
 
-<p align="center"><img src="site/images/chapterforge_logo.png" /></p>
+<p align="center"><img src="site/images/chapterforge-logo.svg" width="30%" /></p>
 
 ChapterForge is a library and CLI to mux chapters (text and optional images) into MP4 files while preserving metadata and handling Apple-compatible chapter tracks.
 
