@@ -23,8 +23,8 @@ int main() {
         std::cerr << "parse_mp4 returned nullopt for " << path << "\n";
         return 1;
     }
-    if (parsed->stco.empty() || parsed->stsc.empty() || parsed->stsz.empty() ||
-        parsed->stsd.empty()) {
+    if ((parsed->stco.empty() && parsed->co64.empty()) || parsed->stsc.empty() ||
+        parsed->stsz.empty() || parsed->stsd.empty()) {
         std::cerr << "stbl atoms missing for " << path << "\n";
         return 2;
     }
