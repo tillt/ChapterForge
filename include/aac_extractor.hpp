@@ -15,6 +15,7 @@
 struct AacExtractResult {
     std::vector<std::vector<uint8_t>> frames;  // raw AAC frames (ADTS header stripped)
     std::vector<uint32_t> sizes;               // raw frame sizes
+    std::vector<uint32_t> chunk_sizes;          // samples per source chunk
 
     uint32_t sample_rate = 0;
     uint8_t sampling_index = 0;
@@ -27,6 +28,7 @@ struct AacExtractResult {
     std::vector<uint8_t> stsc_payload;
     std::vector<uint8_t> stsz_payload;
     std::vector<uint8_t> stco_payload;
+    std::vector<uint8_t> co64_payload;
 
     // Optional: original meta/ilst payloads (when source is MP4/M4A)
     std::vector<uint8_t> meta_payload;
@@ -41,7 +43,7 @@ AacExtractResult extract_adts_frames(const std::vector<uint8_t> &data);
 /**
  * @brief Extract AAC frames and related tables from an MP4/M4A source.
  *
- * Preferred when the input is already an MP4 container so we can reuse stsd/stts/stsc/stsz/stco and
- * any meta/ilst payloads.
+ * Preferred when the input is already an MP4 container so we can reuse its audio sample tables
+ * (including stco or co64) and any meta/ilst payloads.
  */
 std::optional<AacExtractResult> extract_from_mp4(const std::string &path);

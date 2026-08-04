@@ -123,7 +123,8 @@ std::unique_ptr<Atom> build_audio_stbl_raw(const std::vector<uint8_t> &stsd_payl
                                            const std::vector<uint8_t> &stts_payload,
                                            const std::vector<uint8_t> &stsc_payload,
                                            const std::vector<uint8_t> &stsz_payload,
-                                           const std::vector<uint8_t> &stco_payload) {
+                                           const std::vector<uint8_t> &stco_payload,
+                                           const std::vector<uint8_t> &co64_payload) {
     auto stbl = Atom::create("stbl");
 
     auto stsd = Atom::create("stsd");
@@ -142,9 +143,15 @@ std::unique_ptr<Atom> build_audio_stbl_raw(const std::vector<uint8_t> &stsd_payl
     stsz->payload = stsz_payload;
     stbl->add(std::move(stsz));
 
-    auto stco = Atom::create("stco");
-    stco->payload = stco_payload;
-    stbl->add(std::move(stco));
+    if (!co64_payload.empty()) {
+        auto co64 = Atom::create("co64");
+        co64->payload = co64_payload;
+        stbl->add(std::move(co64));
+    } else {
+        auto stco = Atom::create("stco");
+        stco->payload = stco_payload;
+        stbl->add(std::move(stco));
+    }
 
     return stbl;
 }

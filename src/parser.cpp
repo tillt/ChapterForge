@@ -8,9 +8,11 @@
 
 #include "parser.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <sstream>
 #include <chrono>
@@ -26,7 +28,7 @@ constexpr uint64_t kAtomHeaderSize = 8;
 constexpr uint64_t kFullBoxBaseHeader = 12;  // size+type+version/flags
 constexpr uint64_t kMetaReservedBytes = 4;
 constexpr uint64_t kHdlrMinPayload = 20;
-constexpr uint64_t kMaxAtomPayload = 512 * 1024 * 1024;  // 512 MB safety bound
+constexpr uint64_t kMaxBufferedPayload = 512 * 1024 * 1024;
 
 }  // namespace
 
@@ -47,23 +49,39 @@ uint64_t read_u64(std::istream &in) {
            (uint64_t(b[6]) << 8) | (uint64_t(b[7]));
 }
 
-// Read atom header: size + type.
-static Mp4AtomInfo read_atom_header(std::istream &in) {
+// Read and validate an atom header against its enclosing byte range.
+static Mp4AtomInfo read_atom_header(std::istream &in, uint64_t enclosing_end) {
     Mp4AtomInfo info;
-    info.offset = in.tellg();
-    info.size = read_u32(in);
-    info.type = read_u32(in);
-
-    if (info.size == 1) {
-        // 64-bit extended size.
-        info.size = read_u64(in);
+    const std::streampos pos = in.tellg();
+    if (pos < 0) {
+        return info;
     }
-    // Hard sanity: reject absurd payloads early (protect against corrupted headers).
-    if (info.size >= kAtomHeaderSize &&
-        (info.size - kAtomHeaderSize) > kMaxAtomPayload) {
-        CH_LOG("warn", "atom " << fourcc_to_string(info.type)
-                               << " claims payload " << (info.size - kAtomHeaderSize)
-                               << " bytes; exceeds safety bound, skipping");
+    info.offset = static_cast<uint64_t>(pos);
+    if (info.offset > enclosing_end || enclosing_end - info.offset < kAtomHeaderSize) {
+        return info;
+    }
+
+    const uint32_t size32 = read_u32(in);
+    info.type = read_u32(in);
+    if (!in) {
+        info.size = 0;
+        return info;
+    }
+
+    if (size32 == 1) {
+        if (enclosing_end - info.offset < 16) {
+            return info;
+        }
+        info.header_size = 16;
+        info.size = read_u64(in);
+    } else if (size32 == 0) {
+        // A zero size extends to the end of the enclosing box (or file at top level).
+        info.size = enclosing_end - info.offset;
+    } else {
+        info.size = size32;
+    }
+
+    if (!in || info.size < info.header_size || info.size > enclosing_end - info.offset) {
         info.size = 0;
     }
     return info;
@@ -71,65 +89,89 @@ static Mp4AtomInfo read_atom_header(std::istream &in) {
 
 // Utility: read an atom payload into a byte buffer.
 static std::vector<uint8_t> read_bytes(std::istream &in, uint64_t size) {
-    std::vector<uint8_t> buf(size);
-    in.read(reinterpret_cast<char *>(buf.data()), size);
+    if (size > kMaxBufferedPayload || size > std::numeric_limits<size_t>::max() ||
+        size > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+        CH_LOG("error", "refusing to buffer atom payload of " << size << " bytes");
+        skip(in, size);
+        return {};
+    }
+    std::vector<uint8_t> buf(static_cast<size_t>(size));
+    in.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(size));
+    if (in.gcount() != static_cast<std::streamsize>(size)) {
+        return {};
+    }
     return buf;
 }
 
-
-static bool grab_atom_from_buffer(const std::vector<uint8_t> &buf, const char *fourcc,
-                                  std::vector<uint8_t> &dst) {
-    if (!dst.empty()) {
-        return false;
-    }
-    for (size_t i = 0; i + 8 <= buf.size(); ++i) {
-        if (buf[i + 4] == static_cast<uint8_t>(fourcc[0]) &&
-            buf[i + 5] == static_cast<uint8_t>(fourcc[1]) &&
-            buf[i + 6] == static_cast<uint8_t>(fourcc[2]) &&
-            buf[i + 7] == static_cast<uint8_t>(fourcc[3])) {
-            uint32_t sz = (buf[i] << 24) | (buf[i + 1] << 16) | (buf[i + 2] << 8) | buf[i + 3];
-            uint64_t end = static_cast<uint64_t>(i) + static_cast<uint64_t>(sz);
-            if (sz >= 8 && end <= buf.size() && end >= i + 8) {
-                dst.assign(buf.begin() + i + 8, buf.begin() + end);
-                CH_LOG("debug", "grabbed " << fourcc << " via raw scan, bytes=" << dst.size());
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-// Naive scan for ilst payload (fallback when structured parse misses it).
-static std::vector<uint8_t> scan_ilst_payload(const std::string &path) {
+// Streaming scan for ilst payload inside a validated moov range.
+static std::vector<uint8_t> scan_ilst_payload(const std::string &path, uint64_t range_offset,
+                                              uint64_t range_size) {
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) {
         return {};
     }
     f.seekg(0, std::ios::end);
-    std::streamoff len = f.tellg();
+    const std::streamoff len = f.tellg();
     if (len <= 0) {
         return {};
     }
-    size_t sz = static_cast<size_t>(len);
-    f.seekg(0, std::ios::beg);
-    std::vector<uint8_t> data(sz);
-    f.read(reinterpret_cast<char *>(data.data()), sz);
-    for (size_t i = 0; i + 4 <= data.size(); ++i) {
-        if (data[i] == 'i' && data[i + 1] == 'l' && data[i + 2] == 's' && data[i + 3] == 't') {
-            if (i < 4) {
+    const uint64_t file_size = static_cast<uint64_t>(len);
+    if (range_offset > file_size || range_size > file_size - range_offset) {
+        return {};
+    }
+    const uint64_t range_end = range_offset + range_size;
+    f.seekg(static_cast<std::streamoff>(range_offset), std::ios::beg);
+
+    constexpr size_t kScanChunkSize = 1024 * 1024;
+    constexpr size_t kHeaderOverlap = 7;
+    std::vector<uint8_t> window(kScanChunkSize + kHeaderOverlap);
+    size_t carry = 0;
+    uint64_t consumed = range_offset;
+
+    while (consumed < range_end) {
+        const size_t wanted =
+            static_cast<size_t>(std::min<uint64_t>(kScanChunkSize, range_end - consumed));
+        f.read(reinterpret_cast<char *>(window.data() + carry),
+               static_cast<std::streamsize>(wanted));
+        const size_t got = static_cast<size_t>(f.gcount());
+        if (got == 0) {
+            break;
+        }
+
+        const size_t available = carry + got;
+        const uint64_t window_offset = consumed - carry;
+        for (size_t i = 0; i + kAtomHeaderSize <= available; ++i) {
+            if (window[i + 4] != 'i' || window[i + 5] != 'l' || window[i + 6] != 's' ||
+                window[i + 7] != 't') {
                 continue;
             }
-            uint32_t size =
-                (data[i - 4] << 24) | (data[i - 3] << 16) | (data[i - 2] << 8) | (data[i - 1]);
-            if (size < 8) {
+
+            const uint32_t atom_size = (window[i] << 24) | (window[i + 1] << 16) |
+                                       (window[i + 2] << 8) | window[i + 3];
+            if (atom_size < kAtomHeaderSize) {
                 continue;
             }
-            size_t payload_size = size - 8;
-            if (i + 4 + payload_size <= data.size()) {
-                return std::vector<uint8_t>(data.begin() + i + 4,
-                                            data.begin() + i + 4 + payload_size);
+            const uint64_t atom_offset = window_offset + i;
+            const uint64_t payload_size = atom_size - kAtomHeaderSize;
+            if (payload_size > kMaxBufferedPayload || atom_offset < range_offset ||
+                atom_offset > range_end || atom_size > range_end - atom_offset) {
+                continue;
+            }
+
+            std::ifstream payload_in(path, std::ios::binary);
+            payload_in.seekg(static_cast<std::streamoff>(atom_offset + kAtomHeaderSize),
+                             std::ios::beg);
+            std::vector<uint8_t> payload(static_cast<size_t>(payload_size));
+            payload_in.read(reinterpret_cast<char *>(payload.data()),
+                            static_cast<std::streamsize>(payload_size));
+            if (payload_in.gcount() == static_cast<std::streamsize>(payload_size)) {
+                return payload;
             }
         }
+
+        consumed += got;
+        carry = std::min(kHeaderOverlap, available);
+        std::memmove(window.data(), window.data() + available - carry, carry);
     }
     return {};
 }
@@ -161,6 +203,11 @@ static void parse_mdhd(std::istream &in, uint64_t size, uint32_t &timescale, uin
 // Extract ilst from meta payload (payload only, after size/type).
 static void parse_meta_payload(std::istream &in, uint64_t size, ParsedMp4 &out) {
     const uint64_t start = (uint64_t)in.tellg();
+    const uint64_t end = start + size;
+    if (size < 4) {
+        in.seekg(end);
+        return;
+    }
 
     // meta full box header.
     uint8_t version = in.get();
@@ -192,13 +239,13 @@ static void parse_meta_payload(std::istream &in, uint64_t size, ParsedMp4 &out) 
             remain -= kMetaReservedBytes;
         }
         while (remain > kAtomHeaderSize) {
-            auto child = read_atom_header(in);
+            auto child = read_atom_header(in, end);
             if (!in || child.size == 0 || child.size < kAtomHeaderSize || child.size > remain) {
                 CH_LOG("debug", "meta child invalid size=" << child.size << " remain=" << remain);
                 break;
             }
-            uint64_t payload_size = child.size - kAtomHeaderSize;
-            if (payload_size > remain - kAtomHeaderSize) {
+            uint64_t payload_size = child.size - child.header_size;
+            if (child.header_size > remain || payload_size > remain - child.header_size) {
                 CH_LOG("debug", "meta child payload exceeds remain; breaking");
                 break;
             }
@@ -226,7 +273,6 @@ static void parse_meta_payload(std::istream &in, uint64_t size, ParsedMp4 &out) 
     }
 
     // Seek to end of meta box.
-    uint64_t end = start + size;
     in.seekg(end);
 }
 
@@ -252,6 +298,10 @@ static void parse_hdlr(std::istream &in, uint64_t payload_size, TrackParseResult
     std::string name;
     if (payload_size > consumed) {
         uint64_t name_len = payload_size - consumed;
+        if (name_len > 1024 * 1024) {
+            skip(in, name_len);
+            return;
+        }
         name.resize(static_cast<size_t>(name_len));
         in.read(name.data(), (std::streamsize)name_len);
         // Trim any trailing nulls.
@@ -294,14 +344,15 @@ static void parse_tkhd(std::istream &in, uint64_t payload_size, TrackParseResult
 static void parse_stbl(std::istream &in, uint64_t size, TrackParseResult &track) {
     CH_LOG("debug", "parse_stbl size=" << size);
     uint64_t start = (uint64_t)in.tellg();
+    uint64_t end = start + size;
     uint64_t remain = size;
 
     while (remain >= 8) {
-        auto info = read_atom_header(in);
+        auto info = read_atom_header(in, end);
         if (!in || info.size == 0 || info.size < 8) {
             break;
         }
-        uint64_t payload_size = info.size - 8;
+        uint64_t payload_size = info.size - info.header_size;
 
         switch (info.type) {
             case ('s' << 24 | 't' << 16 | 's' << 8 | 'd'):  // stsd
@@ -339,6 +390,13 @@ static void parse_stbl(std::istream &in, uint64_t size, TrackParseResult &track)
                     skip(in, payload_size);
                 }
                 break;
+            case ('c' << 24 | 'o' << 16 | '6' << 8 | '4'):  // co64
+                if (track.co64.empty()) {
+                    track.co64 = read_bytes(in, payload_size);
+                } else {
+                    skip(in, payload_size);
+                }
+                break;
             default:
                 skip(in, payload_size);
         }
@@ -346,13 +404,13 @@ static void parse_stbl(std::istream &in, uint64_t size, TrackParseResult &track)
         remain -= info.size;
     }
 
-    uint64_t end = start + size;
     in.seekg(end);
     CH_LOG("debug", "stbl parsed sizes stsd=" << track.stsd.size()
                                                << " stts=" << track.stts.size()
                                                << " stsc=" << track.stsc.size()
                                                << " stsz=" << track.stsz.size()
-                                               << " stco=" << track.stco.size());
+                                               << " stco=" << track.stco.size()
+                                               << " co64=" << track.co64.size());
 }
 
 // Parse mdia box of a track.
@@ -363,12 +421,12 @@ static bool parse_mdia(std::istream &in, uint64_t mpay, uint64_t mdia_end,
 
     while (mdia_remain >= 8) {
         CH_LOG("debug", " mdia pos=" << (uint64_t)in.tellg() << " remain=" << mdia_remain);
-        auto m = read_atom_header(in);
+        auto m = read_atom_header(in, mdia_end);
         if (!in || m.size == 0 || m.size < 8) {
             CH_LOG("debug", "mdia break: stream bad or size<8");
             break;
         }
-        uint64_t mpay_child = m.size - 8;
+        uint64_t mpay_child = m.size - m.header_size;
         if (m.size > mdia_remain) {
             CH_LOG("debug", " mdia child type=" << fourcc_to_string(m.type) << " claims size="
                                                 << m.size << " but remain=" << mdia_remain
@@ -394,7 +452,7 @@ static bool parse_mdia(std::istream &in, uint64_t mpay, uint64_t mdia_end,
             }
             CH_LOG("debug", " mdia child overflow; clamping size " << m.size << " -> " << allowed);
             m.size = allowed;
-            mpay_child = m.size - 8;
+            mpay_child = m.size - m.header_size;
         }
 
         if (m.type == ('m' << 24 | 'd' << 16 | 'h' << 8 | 'd')) {
@@ -414,12 +472,12 @@ static bool parse_mdia(std::istream &in, uint64_t mpay, uint64_t mdia_end,
             CH_LOG("debug", "  enter minf end=" << minf_end);
 
             while (minf_rem >= 8) {
-                auto mi = read_atom_header(in);
+                auto mi = read_atom_header(in, minf_end);
                 if (!in || mi.size < 8) {
                     CH_LOG("debug", "  minf break: stream bad or size<8");
                     break;
                 }
-                uint64_t mi_pay = mi.size - 8;
+                uint64_t mi_pay = mi.size - mi.header_size;
                 CH_LOG("debug", "  minf child=" << std::hex << mi.type << std::dec
                                                  << " size=" << mi.size);
 
@@ -478,17 +536,22 @@ mdia_done:
 static std::optional<TrackParseResult> parse_trak(std::istream &in, uint64_t c_payload,
                                                   uint64_t file_size, bool &force_fallback) {
     (void)file_size;
+    if (c_payload < kAtomHeaderSize) {
+        skip(in, c_payload);
+        force_fallback = true;
+        return std::nullopt;
+    }
     uint64_t trak_end = (uint64_t)in.tellg() + c_payload;
     uint64_t trak_remain = c_payload;
     TrackParseResult track;
     CH_LOG("debug", "trak start end=" << trak_end);
 
     while (trak_remain >= 8) {
-        auto tchild = read_atom_header(in);
+        auto tchild = read_atom_header(in, trak_end);
         if (!in || tchild.size == 0 || tchild.size < 8) {
             break;
         }
-        uint64_t tpay = tchild.size - 8;
+        uint64_t tpay = tchild.size - tchild.header_size;
         CH_LOG("debug", " trak child=" << fourcc_to_string(tchild.type) << " size=" << tchild.size);
 
         if (tchild.type == ('t' << 24 | 'k' << 16 | 'h' << 8 | 'd')) {
@@ -533,7 +596,7 @@ static void parse_moov(std::istream &in, const Mp4AtomInfo &atom, uint64_t file_
 
     CH_LOG("debug", "enter moov @0x" << std::hex << atom.offset << std::dec << " end=" << end);
     while (((uint64_t)in.tellg()) + 8 <= end) {
-        auto child = read_atom_header(in);
+        auto child = read_atom_header(in, end);
         if (!in || child.size == 0 || child.size < 8) {
             break;
         }
@@ -548,7 +611,7 @@ static void parse_moov(std::istream &in, const Mp4AtomInfo &atom, uint64_t file_
             }
         }
 
-        uint64_t c_payload = child.size - 8;
+        uint64_t c_payload = child.size - child.header_size;
         CH_LOG("debug", "moov child=" << fourcc_to_string(child.type) << " size=" << child.size
                                       << " offset=0x" << std::hex << child.offset << std::dec);
 
@@ -556,15 +619,18 @@ static void parse_moov(std::istream &in, const Mp4AtomInfo &atom, uint64_t file_
             case ('u' << 24 | 'd' << 16 | 't' << 8 | 'a'): {
                 uint64_t udta_end = (uint64_t)in.tellg() + c_payload;
                 while (((uint64_t)in.tellg()) + 8 <= udta_end) {
-                    auto u = read_atom_header(in);
+                    auto u = read_atom_header(in, udta_end);
                     if (!in || u.size < 8) {
                         break;
                     }
-                    uint64_t upay = u.size - 8;
+                    uint64_t upay = u.size - u.header_size;
 
                     if (u.type == ('m' << 24 | 'e' << 16 | 't' << 8 | 'a')) {
                         CH_LOG("debug", "found meta inside udta");
                         auto meta_buf = read_bytes(in, upay);
+                        if (meta_buf.empty() && upay != 0) {
+                            break;
+                        }
                         if (out.meta_payload.empty()) {
                             out.meta_payload = meta_buf;
                         }
@@ -580,6 +646,9 @@ static void parse_moov(std::istream &in, const Mp4AtomInfo &atom, uint64_t file_
             case ('m' << 24 | 'e' << 16 | 't' << 8 | 'a'): {
                 CH_LOG("debug", "found meta under moov");
                 auto meta_buf = read_bytes(in, c_payload);
+                if (meta_buf.empty() && c_payload != 0) {
+                    break;
+                }
                 if (out.meta_payload.empty()) {
                     out.meta_payload = meta_buf;
                 }
@@ -605,6 +674,7 @@ static void parse_moov(std::istream &in, const Mp4AtomInfo &atom, uint64_t file_
                         out.stsc = track.stsc;
                         out.stsz = track.stsz;
                         out.stco = track.stco;
+                        out.co64 = track.co64;
                     }
                 }
                 out.tracks.push_back(track);
@@ -626,6 +696,7 @@ std::optional<ParsedMp4> parse_mp4(const std::string &path) {
     ParsedMp4 out;
     uint32_t best_audio_samples = 0;
     bool force_fallback = false;
+    std::vector<Mp4AtomInfo> moov_atoms;
 
     CH_LOG("debug", "parse_mp4 enter path=" << path);
     std::ifstream in(path, std::ios::binary);
@@ -635,7 +706,12 @@ std::optional<ParsedMp4> parse_mp4(const std::string &path) {
     }
 
     in.seekg(0, std::ios::end);
-    const uint64_t file_size = static_cast<uint64_t>(in.tellg());
+    const std::streampos file_end = in.tellg();
+    if (file_end < 0) {
+        CH_LOG("error", "parse_mp4: cannot determine file size for " << path);
+        return std::nullopt;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(file_end);
     in.seekg(0, std::ios::beg);
     CH_LOG("debug", "parse_mp4: size=" << file_size << " path=" << path);
 
@@ -643,9 +719,9 @@ std::optional<ParsedMp4> parse_mp4(const std::string &path) {
         if (force_fallback) {
             break;
         }
-        Mp4AtomInfo atom = read_atom_header(in);
+        Mp4AtomInfo atom = read_atom_header(in, file_size);
         if (atom.size == 0) {
-            CH_LOG("warn", "parse_mp4: atom with zero/invalid size encountered, bailing");
+            CH_LOG("error", "parse_mp4: invalid atom size encountered, bailing");
             break;
         }
         if (atom.size < 8 || atom.offset + atom.size > file_size) {
@@ -654,7 +730,7 @@ std::optional<ParsedMp4> parse_mp4(const std::string &path) {
                                                                << " file=" << file_size);
             break;
         }
-        uint64_t payload_size = atom.size - 8;
+        uint64_t payload_size = atom.size - atom.header_size;
 
         switch (atom.type) {
             case ('m' << 24 | 'd' << 16 | 'a' << 8 | 't'): {  // mdat
@@ -663,6 +739,7 @@ std::optional<ParsedMp4> parse_mp4(const std::string &path) {
                 break;
             }
             case ('m' << 24 | 'o' << 16 | 'o' << 8 | 'v'): {  // moov
+                moov_atoms.push_back(atom);
                 parse_moov(in, atom, file_size, out, best_audio_samples, force_fallback);
                 break;
             }
@@ -673,43 +750,23 @@ std::optional<ParsedMp4> parse_mp4(const std::string &path) {
 
     const auto t_struct_done = std::chrono::steady_clock::now();
 
-    // Fallback: flat scan for sample-table atoms if they were not captured.
-    if (out.stsz.empty() || out.stco.empty() || out.stsc.empty() || out.stsd.empty()) {
-        CH_LOG("debug", "fallback flat scan for stbl atoms");
-        out.used_fallback_stbl = true;
-        // load whole file into memory and search for atoms by signature.
-        in.clear();
-        in.seekg(0, std::ios::end);
-        std::streamoff len = in.tellg();
-        if (len <= 0) {
-            return out;
-        }
-        in.seekg(0, std::ios::beg);
-        std::vector<uint8_t> buf(static_cast<size_t>(len));
-        in.read(reinterpret_cast<char *>(buf.data()), len);
-
-        grab_atom_from_buffer(buf, "stsd", out.stsd);
-        grab_atom_from_buffer(buf, "stts", out.stts);
-        grab_atom_from_buffer(buf, "stsc", out.stsc);
-        grab_atom_from_buffer(buf, "stsz", out.stsz);
-        grab_atom_from_buffer(buf, "stco", out.stco);
-        if (out.ilst_payload.empty()) {
-            grab_atom_from_buffer(buf, "ilst", out.ilst_payload);
-        }
-    }
-
-    // Fallback scan for ilst if still missing.
+    // Metadata fallback stays within validated moov ranges and never scans media payloads.
     if (out.ilst_payload.empty()) {
-        auto ilst = scan_ilst_payload(path);
-        if (!ilst.empty()) {
-            out.ilst_payload = std::move(ilst);
-            CH_LOG("debug", "ilst found via naive scan, bytes=" << out.ilst_payload.size());
+        for (const auto &moov : moov_atoms) {
+            auto ilst = scan_ilst_payload(path, moov.offset, moov.size);
+            if (!ilst.empty()) {
+                out.ilst_payload = std::move(ilst);
+                CH_LOG("debug", "ilst found via bounded moov scan, bytes="
+                                    << out.ilst_payload.size());
+                break;
+            }
         }
     }
     const auto t_fallback_done = std::chrono::steady_clock::now();
 
-    if (out.stco.empty() || out.stsc.empty() || out.stsz.empty() || out.stsd.empty()) {
-        CH_LOG("error", "parse_mp4: missing stbl atoms stco/stsc/stsz/stsd");
+    if ((out.stco.empty() && out.co64.empty()) || out.stsc.empty() || out.stsz.empty() ||
+        out.stsd.empty()) {
+        CH_LOG("error", "parse_mp4: missing stbl atoms stco/co64/stsc/stsz/stsd");
     }
     const auto t_done = std::chrono::steady_clock::now();
     const auto ms_struct =
@@ -720,7 +777,8 @@ std::optional<ParsedMp4> parse_mp4(const std::string &path) {
     const auto ms_total =
         std::chrono::duration_cast<std::chrono::milliseconds>(t_done - t_start).count();
 
-    CH_LOG("debug", "parse_mp4 done stco=" << out.stco.size() << " stsc=" << out.stsc.size()
+    CH_LOG("debug", "parse_mp4 done stco=" << out.stco.size() << " co64=" << out.co64.size()
+                                           << " stsc=" << out.stsc.size()
                                            << " stsz=" << out.stsz.size()
                                            << " stsd=" << out.stsd.size()
                                            << " ilst=" << out.ilst_payload.size()

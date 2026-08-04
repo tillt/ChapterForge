@@ -1,6 +1,7 @@
 // Unit coverage for writer/builder helpers in mp4_muxer.cpp.
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -8,6 +9,7 @@
 #include "aac_extractor.hpp"
 #include "chapter_image_sample.hpp"
 #include "chapter_text_sample.hpp"
+#include "mdat_writer.hpp"
 #include "mp4a_builder.hpp"
 #include "mp4_muxer.hpp"
 
@@ -26,7 +28,6 @@ bool check(bool cond, const std::string &msg) {
     }
     return cond;
 }
-
 std::vector<uint8_t> make_stsc_payload(const std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> &entries) {
     // version+flags (4 bytes) + entry_count (4 bytes) + N entries of 12 bytes.
     std::vector<uint8_t> out(8, 0);
@@ -128,6 +129,42 @@ bool test_compute_durations() {
                 "text durations derived from starts");
     ok &= check(info.image_ms == std::vector<uint32_t>({10240}),
                 "image duration fills remainder");
+
+    // MP4 packet timing is codec-specific. ALAC commonly uses 4096 samples per packet, so stts
+    // must take precedence over the AAC-LC fallback of 1024.
+    aac.stts_payload = {0, 0, 0, 0, 0, 0, 0, 1,
+                        0, 0, 0, 10, 0, 0, 16, 0};
+    info = compute_durations_for_test(aac, cfg, {t0, t1}, {img0});
+    ok &= check(info.audio_duration_ts == 40960, "stts duration used for ALAC packets");
+    ok &= check(info.audio_duration_ms == 40960, "ALAC stts duration converted to ms");
+    return ok;
+}
+
+bool test_64_bit_chunk_offsets() {
+    auto moov = Atom::create("moov");
+    auto stco = Atom::create("stco");
+    stco->payload = {0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0};
+    moov->add(std::move(stco));
+
+    promote_stco_to_co64(moov.get());
+    auto co64 = moov->find("co64");
+    bool ok = check(co64.size() == 1 && co64[0]->payload.size() == 16,
+                    "stco promoted to co64");
+
+    MdatOffsets offsets;
+    offsets.payload_start = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 100;
+    offsets.audio_offsets = {5};
+    patch_all_stco(moov.get(), offsets);
+    const auto &p = co64[0]->payload;
+    uint64_t patched = 0;
+    for (size_t i = 8; i < 16; ++i) {
+        patched = (patched << 8) | p[i];
+    }
+    ok &= check(patched == offsets.payload_start + 5, "64-bit chunk offset patched");
+    ok &= check(mdat_header_size(std::numeric_limits<uint32_t>::max() - 8) == 8,
+                "32-bit mdat boundary uses compact header");
+    ok &= check(mdat_header_size(std::numeric_limits<uint32_t>::max() - 7) == 16,
+                "large mdat uses extended header");
     return ok;
 }
 
@@ -140,5 +177,6 @@ int main() {
     ok &= test_encode_tx3g();
     ok &= test_encode_track_counts();
     ok &= test_compute_durations();
+    ok &= test_64_bit_chunk_offsets();
     return ok ? 0 : 1;
 }

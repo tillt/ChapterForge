@@ -16,9 +16,10 @@
 #include <vector>
 
 struct Mp4AtomInfo {
-    uint32_t type;
-    uint64_t size;    // total atom size.
-    uint64_t offset;  // offset in file.
+    uint32_t type = 0;
+    uint64_t size = 0;         // Total atom size, including its header.
+    uint64_t offset = 0;       // Offset of the atom header in the file or enclosing stream.
+    uint64_t header_size = 8;  // 8 normally, 16 when a 64-bit extended size is present.
 };
 
 namespace parser_detail {
@@ -35,12 +36,13 @@ struct TrackParseResult {
     std::vector<uint8_t> stsc;
     std::vector<uint8_t> stsz;
     std::vector<uint8_t> stco;
+    std::vector<uint8_t> co64;
 };
 }  // namespace parser_detail
 
 // Minimal parsed MP4 data for our authoring needs.
 struct ParsedMp4 {
-    bool used_fallback_stbl = false;  // true if stbl atoms were recovered via flat scan.
+    bool used_fallback_stbl = false;  // Reserved for reporting parser recovery paths.
 
     // All parsed tracks (audio/text/video).
     std::vector<parser_detail::TrackParseResult> tracks;
@@ -60,6 +62,7 @@ struct ParsedMp4 {
     std::vector<uint8_t> stsc;
     std::vector<uint8_t> stsz;
     std::vector<uint8_t> stco;
+    std::vector<uint8_t> co64;
 };
 
 // Utility: read big-endian 32-bit value.

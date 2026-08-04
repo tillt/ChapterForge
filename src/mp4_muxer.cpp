@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <map>
 #include <vector>
@@ -70,7 +71,6 @@ static std::vector<uint32_t> build_audio_chunk_plan(uint32_t sample_count) {
     }
     return chunks;
 }
-
 // Derive samples-per-chunk plan from stsc payload.
 static std::vector<uint32_t> derive_chunk_plan(const std::vector<uint8_t> &stsc_payload,
                                                uint32_t sample_count) {
@@ -122,6 +122,34 @@ static std::vector<uint32_t> derive_chunk_plan(const std::vector<uint8_t> &stsc_
         }
     }
     return plan;
+}
+
+static std::optional<uint64_t> duration_from_stts(const std::vector<uint8_t> &stts_payload) {
+    if (stts_payload.size() < 8) {
+        return std::nullopt;
+    }
+    const uint32_t entry_count = (stts_payload[4] << 24) | (stts_payload[5] << 16) |
+                                 (stts_payload[6] << 8) | stts_payload[7];
+    if (entry_count > (stts_payload.size() - 8) / 8) {
+        return std::nullopt;
+    }
+
+    uint64_t duration = 0;
+    size_t pos = 8;
+    for (uint32_t i = 0; i < entry_count; ++i, pos += 8) {
+        const uint32_t sample_count = (stts_payload[pos] << 24) |
+                                      (stts_payload[pos + 1] << 16) |
+                                      (stts_payload[pos + 2] << 8) | stts_payload[pos + 3];
+        const uint32_t sample_delta = (stts_payload[pos + 4] << 24) |
+                                      (stts_payload[pos + 5] << 16) |
+                                      (stts_payload[pos + 6] << 8) | stts_payload[pos + 7];
+        if (sample_delta != 0 &&
+            sample_count > (std::numeric_limits<uint64_t>::max() - duration) / sample_delta) {
+            return std::nullopt;
+        }
+        duration += static_cast<uint64_t>(sample_count) * sample_delta;
+    }
+    return duration == 0 ? std::nullopt : std::optional<uint64_t>(duration);
 }
 
 struct DurationInfo {
@@ -245,7 +273,10 @@ static DurationInfo compute_durations(const AacExtractResult &aac, Mp4aConfig &a
         aac.audio_object_type ? aac.audio_object_type : audio_cfg.audio_object_type;
 
     info.audio_timescale = audio_cfg.sample_rate;
-    info.audio_duration_ts = static_cast<uint64_t>(aac.frames.size()) * kAacSamplesPerFrame;
+    // MP4 inputs carry their exact packet timing in stts. This matters for codecs such as ALAC,
+    // whose packets commonly represent 4096 PCM samples rather than AAC-LC's 1024.
+    info.audio_duration_ts = duration_from_stts(aac.stts_payload).value_or(
+        static_cast<uint64_t>(aac.frames.size()) * kAacSamplesPerFrame);
     info.audio_duration_ms =
         static_cast<uint32_t>((info.audio_duration_ts * 1000 + info.audio_timescale - 1) /
                               info.audio_timescale);
@@ -309,9 +340,11 @@ static ChunkPlans build_chunk_plans(const AacExtractResult &aac, uint32_t audio_
                                     const PreparedTextTracks &texts,
                                     const std::vector<std::vector<uint8_t>> &image_samples) {
     ChunkPlans plans;
-    plans.audio =
-        aac.stsc_payload.empty() ? build_audio_chunk_plan(audio_sample_count)
-                                 : derive_chunk_plan(aac.stsc_payload, audio_sample_count);
+    plans.audio = !aac.chunk_sizes.empty()
+                      ? aac.chunk_sizes
+                      : (aac.stsc_payload.empty() ? build_audio_chunk_plan(audio_sample_count)
+                                                  : derive_chunk_plan(aac.stsc_payload,
+                                                                      audio_sample_count));
     plans.text.push_back(std::vector<uint32_t>(texts.primary.size(), 1));
     for (const auto &samples : texts.extras) {
         plans.text.emplace_back(samples.size(), 1);
@@ -512,13 +545,13 @@ bool write_mp4(const std::string &output_path, const AacExtractResult &aac,
     // Pre-build stbls (needed for both fast-start and normal paths)
     std::unique_ptr<Atom> stbl_audio;
     if (!aac.stsd_payload.empty() && !aac.stts_payload.empty() && !aac.stsc_payload.empty() &&
-        !aac.stsz_payload.empty() && !aac.stco_payload.empty()) {
+        !aac.stsz_payload.empty() && (!aac.stco_payload.empty() || !aac.co64_payload.empty())) {
         // Golden-aligned path: reuse the source audio stbl verbatim. Rebuilding stbl for audio
         // triggered decoding issues in Apple players even when the fields were “correct” per spec,
         // so we preserve the original structure whenever we can.
         CH_LOG("debug", "Reusing source audio stbl");
         stbl_audio = build_audio_stbl_raw(aac.stsd_payload, aac.stts_payload, aac.stsc_payload,
-                                          aac.stsz_payload, aac.stco_payload);
+                                          aac.stsz_payload, aac.stco_payload, aac.co64_payload);
     } else {
         CH_LOG("debug", "Building new audio stbl");
         stbl_audio =
@@ -613,6 +646,14 @@ bool write_mp4(const std::string &output_path, const AacExtractResult &aac,
     auto moov = build_moov(mvhd_timescale, mvhd_duration, std::move(trak_audio),
                            std::move(text_traks), std::move(trak_image), std::move(udta));
     moov->fix_size_recursive();
+    const uint64_t media_bytes =
+        media_payload_size(audio_samples, all_text_samples, image_samples);
+    const uint64_t media_header_bytes = mdat_header_size(media_bytes);
+    if (static_cast<uint64_t>(ftyp_size) + moov->size() + media_header_bytes + media_bytes >
+        std::numeric_limits<uint32_t>::max()) {
+        promote_stco_to_co64(moov.get());
+        moov->fix_size_recursive();
+    }
     CH_LOG("debug", "moov size=" << moov->size() << " mvhd_duration=" << mvhd_duration);
     auto t_moov_end = now();
 
@@ -625,7 +666,7 @@ bool write_mp4(const std::string &output_path, const AacExtractResult &aac,
         // other valid layouts have shown sporadic playback regressions despite being
         // spec-compliant.
         uint64_t payload_start =
-            static_cast<uint64_t>(ftyp_size) + moov->size() + 8;  // +8 for mdat header
+            static_cast<uint64_t>(ftyp_size) + moov->size() + media_header_bytes;
         MdatOffsets mdat_offs =
             compute_mdat_offsets(payload_start, audio_samples, all_text_samples, image_samples,
                                  chunk_plans.audio, all_text_chunk_plans, chunk_plans.image);
