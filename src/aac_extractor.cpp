@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <cstring>
 
@@ -84,7 +85,6 @@ AacExtractResult extract_adts_frames(const std::vector<uint8_t> &data) {
 
     return out;
 }
-
 // Helpers for MP4 extraction (from container)
 static std::optional<std::vector<uint32_t>> parse_stsz_sizes(
     const std::vector<uint8_t> &stsz_payload) {
@@ -161,7 +161,7 @@ static void parse_esds_audio_cfg(const std::vector<uint8_t> &stsd_payload, Mp4aC
 }
 
 static std::vector<uint32_t> derive_chunk_plan(const std::vector<uint8_t> &stsc_payload,
-                                               uint32_t sample_count) {
+                                               uint32_t chunk_count) {
     std::vector<uint32_t> plan;
     if (stsc_payload.size() < kStscHeaderSize + kStscEntrySize) {
         return plan;
@@ -169,7 +169,6 @@ static std::vector<uint32_t> derive_chunk_plan(const std::vector<uint8_t> &stsc_
     uint32_t entry_count = (stsc_payload[4] << 24) | (stsc_payload[5] << 16) |
                            (stsc_payload[6] << 8) | stsc_payload[7];
     size_t pos = kStscHeaderSize;
-    uint32_t consumed = 0;
     for (uint32_t i = 0; i < entry_count; ++i) {
         if (pos + kStscEntrySize > stsc_payload.size()) {
             break;
@@ -183,21 +182,57 @@ static std::vector<uint32_t> derive_chunk_plan(const std::vector<uint8_t> &stsc_
             next_first = (stsc_payload[pos + 12] << 24) | (stsc_payload[pos + 13] << 16) |
                          (stsc_payload[pos + 14] << 8) | (stsc_payload[pos + 15]);
         }
-        uint32_t chunk_count = (next_first > 0) ? (next_first - first_chunk) : 0;
-        if (chunk_count == 0) {
-            while (consumed < sample_count) {
-                plan.push_back(samples_per_chunk);
-                consumed += samples_per_chunk;
-            }
-        } else {
-            for (uint32_t c = 0; c < chunk_count && consumed < sample_count; ++c) {
-                plan.push_back(samples_per_chunk);
-                consumed += samples_per_chunk;
-            }
+        if (first_chunk == 0 || first_chunk > chunk_count || samples_per_chunk == 0) {
+            return {};
+        }
+        const uint32_t run_end = next_first > 0 ? next_first - 1 : chunk_count;
+        if (run_end < first_chunk || run_end > chunk_count) {
+            return {};
+        }
+        for (uint32_t chunk = first_chunk; chunk <= run_end; ++chunk) {
+            plan.push_back(samples_per_chunk);
         }
         pos += 12;
     }
-    return plan;
+    return plan.size() == chunk_count ? plan : std::vector<uint32_t>{};
+}
+
+static uint32_t stts_sample_count(const std::vector<uint8_t> &stts_payload) {
+    if (stts_payload.size() < 8) {
+        return 0;
+    }
+    const uint32_t entry_count = (stts_payload[4] << 24) | (stts_payload[5] << 16) |
+                                 (stts_payload[6] << 8) | stts_payload[7];
+    if (entry_count > (stts_payload.size() - 8) / 8) {
+        return 0;
+    }
+    uint64_t count = 0;
+    for (uint32_t i = 0; i < entry_count; ++i) {
+        const size_t pos = 8 + static_cast<size_t>(i) * 8;
+        const uint32_t run_count = (stts_payload[pos] << 24) | (stts_payload[pos + 1] << 16) |
+                                   (stts_payload[pos + 2] << 8) | stts_payload[pos + 3];
+        count += run_count;
+        if (count > std::numeric_limits<uint32_t>::max()) {
+            return 0;
+        }
+    }
+    return static_cast<uint32_t>(count);
+}
+
+static bool normalize_stsz(std::vector<uint8_t> &payload, uint32_t sample_count) {
+    if (payload.size() < kStszHeaderSize) {
+        return false;
+    }
+    payload[8] = static_cast<uint8_t>((sample_count >> 24) & 0xFF);
+    payload[9] = static_cast<uint8_t>((sample_count >> 16) & 0xFF);
+    payload[10] = static_cast<uint8_t>((sample_count >> 8) & 0xFF);
+    payload[11] = static_cast<uint8_t>(sample_count & 0xFF);
+    const uint32_t fixed_size = (payload[4] << 24) | (payload[5] << 16) | (payload[6] << 8) |
+                                payload[7];
+    if (fixed_size == 0) {
+        payload.resize(kStszHeaderSize + static_cast<size_t>(sample_count) * 4);
+    }
+    return true;
 }
 
 std::optional<AacExtractResult> extract_from_mp4(const std::string &path) {
@@ -227,19 +262,22 @@ std::optional<AacExtractResult> extract_from_mp4(const std::string &path) {
     }
     CH_LOG("debug", "mp4 parsed optional has value for " << path);
     ParsedMp4 &parsed = *parsed_opt;
-    CH_LOG("debug", "mp4 parsed: stco=" << parsed.stco.size() << " stsc=" << parsed.stsc.size()
+    CH_LOG("debug", "mp4 parsed: stco=" << parsed.stco.size() << " co64=" << parsed.co64.size()
+                                        << " stsc=" << parsed.stsc.size()
                                         << " stsz=" << parsed.stsz.size()
                                         << " stsd=" << parsed.stsd.size());
-    if (parsed.stco.empty() || parsed.stsc.empty() || parsed.stsz.empty() || parsed.stsd.empty()) {
-        CH_LOG("error", "Missing required stbl atoms (stco/stsc/stsz/stsd) in " << path);
+    if ((parsed.stco.empty() && parsed.co64.empty()) || parsed.stsc.empty() ||
+        parsed.stsz.empty() || parsed.stsd.empty() || parsed.stts.empty()) {
+        CH_LOG("error", "Missing required stbl atoms (stco/co64/stsc/stsz/stsd/stts) in "
+                            << path);
         return std::nullopt;
     }
 
     auto sizes_opt = parse_stsz_sizes(parsed.stsz);
-    if (!sizes_opt || parsed.stco.empty() || parsed.stsc.empty()) {
+    if (!sizes_opt) {
         return std::nullopt;
     }
-    const auto &sizes = *sizes_opt;
+    auto sizes = std::move(*sizes_opt);
     if (sizes.empty()) {
         return std::nullopt;
     }
@@ -250,33 +288,67 @@ std::optional<AacExtractResult> extract_from_mp4(const std::string &path) {
         return std::nullopt;
     }
 
-    CH_LOG("debug", "mp4 reuse: sizes=" << sizes.size() << " stco_bytes=" << parsed.stco.size()
-                                        << " stsc_bytes=" << parsed.stsc.size()
-                                        << " file_size=" << file_size);
+    const auto read_be32 = [](const std::vector<uint8_t> &payload, size_t pos) {
+        return (static_cast<uint32_t>(payload[pos]) << 24) |
+               (static_cast<uint32_t>(payload[pos + 1]) << 16) |
+               (static_cast<uint32_t>(payload[pos + 2]) << 8) | payload[pos + 3];
+    };
+    const auto read_be64 = [&](const std::vector<uint8_t> &payload, size_t pos) {
+        return (static_cast<uint64_t>(read_be32(payload, pos)) << 32) |
+               read_be32(payload, pos + 4);
+    };
 
-    std::vector<uint32_t> chunk_plan =
-        derive_chunk_plan(parsed.stsc, static_cast<uint32_t>(sizes.size()));
+    const bool uses_co64 = !parsed.co64.empty();
+    const auto &offset_payload = uses_co64 ? parsed.co64 : parsed.stco;
+    if (offset_payload.size() < 8) {
+        return std::nullopt;
+    }
+    const uint32_t chunk_count = read_be32(offset_payload, 4);
+    const uint64_t offset_width = uses_co64 ? 8 : 4;
+    const uint64_t offsets_expected = 8ull + offset_width * chunk_count;
+    if (offsets_expected > offset_payload.size()) {
+        CH_LOG("error", (uses_co64 ? "co64" : "stco")
+                            << " table truncated: size=" << offset_payload.size()
+                            << " expected>=" << offsets_expected);
+        return std::nullopt;
+    }
+    std::vector<uint64_t> chunk_offsets;
+    chunk_offsets.reserve(chunk_count);
+    for (uint32_t i = 0; i < chunk_count; ++i) {
+        const size_t pos = 8 + static_cast<size_t>(i) * offset_width;
+        chunk_offsets.push_back(uses_co64 ? read_be64(offset_payload, pos)
+                                         : read_be32(offset_payload, pos));
+    }
+
+    std::vector<uint32_t> chunk_plan = derive_chunk_plan(parsed.stsc, chunk_count);
     if (chunk_plan.empty()) {
         return std::nullopt;
     }
-    if (chunk_plan.size() > sizes.size() * 4 || chunk_plan.size() > 1000000) {
-        CH_LOG("error", "Unreasonable chunk plan size=" << chunk_plan.size()
-                                                        << " samples=" << sizes.size());
+    uint64_t mapped_samples = 0;
+    for (const uint32_t samples_per_chunk : chunk_plan) {
+        mapped_samples += samples_per_chunk;
+    }
+    const uint32_t timed_samples = stts_sample_count(parsed.stts);
+    if (mapped_samples == 0 || mapped_samples > std::numeric_limits<uint32_t>::max() ||
+        sizes.size() < mapped_samples || timed_samples != mapped_samples) {
+        CH_LOG("error", "inconsistent audio sample tables: stsz=" << sizes.size()
+                                                                    << " mapped=" << mapped_samples
+                                                                    << " timed=" << timed_samples);
         return std::nullopt;
+    }
+    if (sizes.size() > mapped_samples) {
+        CH_LOG("debug", "normalizing " << (sizes.size() - mapped_samples)
+                                         << " unaddressed stsz entries");
+        sizes.resize(static_cast<size_t>(mapped_samples));
+        if (!normalize_stsz(parsed.stsz, static_cast<uint32_t>(mapped_samples))) {
+            return std::nullopt;
+        }
     }
 
-    std::vector<std::vector<uint8_t>> frames;
-    frames.reserve(sizes.size());
-    size_t sample_idx = 0;
-    const uint8_t *pco = parsed.stco.data();
-    uint32_t stco_count = (pco[4] << 24) | (pco[5] << 16) | (pco[6] << 8) | pco[7];
-    // Validate stco table size matches count and fits in file.
-    uint64_t stco_expected = 8ull + 4ull * stco_count;
-    if (parsed.stco.size() < stco_expected || stco_expected > file_size) {
-        CH_LOG("error", "stco table truncated: size=" << parsed.stco.size()
-                                                      << " expected>=" << stco_expected);
-        return std::nullopt;
-    }
+    CH_LOG("debug", "mp4 reuse: sizes=" << sizes.size() << " chunks=" << chunk_count
+                                        << " offsets=" << (uses_co64 ? "co64" : "stco")
+                                        << " stsc_bytes=" << parsed.stsc.size()
+                                        << " file_size=" << file_size);
 
     // Validate stsc table size matches entry count (12 bytes each after header).
     if (parsed.stsc.size() < 8) {
@@ -290,24 +362,19 @@ std::optional<AacExtractResult> extract_from_mp4(const std::string &path) {
                                                       << " expected>=" << stsc_expected);
         return std::nullopt;
     }
-    CH_LOG("debug", "mp4 reuse: stco_count=" << stco_count << " stsc_entries=" << stsc_entries
+    CH_LOG("debug", "mp4 reuse: chunk_count=" << chunk_count << " stsc_entries=" << stsc_entries
                                              << " chunk_plan=" << chunk_plan.size());
 
     const auto t_parse = std::chrono::steady_clock::now();
 
-    size_t stco_pos = 8;
-    for (uint32_t chunk_idx = 0; chunk_idx < stco_count && chunk_idx < chunk_plan.size() &&
-                                 sample_idx < sizes.size();
-         ++chunk_idx) {
-        if (stco_pos + 4 > parsed.stco.size()) {
-            break;
-        }
-        uint32_t chunk_offset = (pco[stco_pos] << 24) | (pco[stco_pos + 1] << 16) |
-                                (pco[stco_pos + 2] << 8) | pco[stco_pos + 3];
-        stco_pos += 4;
+    std::vector<std::vector<uint8_t>> frames;
+    frames.reserve(sizes.size());
+    size_t sample_idx = 0;
+    for (uint32_t chunk_idx = 0; chunk_idx < chunk_count; ++chunk_idx) {
+        const uint64_t chunk_offset = chunk_offsets[chunk_idx];
         uint32_t samples_in_chunk = chunk_plan[chunk_idx];
         uint64_t chunk_size = 0;
-        for (uint32_t i = 0; i < samples_in_chunk && sample_idx + i < sizes.size(); ++i) {
+        for (uint32_t i = 0; i < samples_in_chunk; ++i) {
             chunk_size += sizes[sample_idx + i];
         }
         if (chunk_size == 0) {
@@ -315,14 +382,14 @@ std::optional<AacExtractResult> extract_from_mp4(const std::string &path) {
         }
 
         // Bounds guard: chunk must fit in file.
-        if (static_cast<uint64_t>(chunk_offset) + chunk_size > file_size) {
+        if (chunk_offset > file_size || chunk_size > file_size - chunk_offset) {
             CH_LOG("error", "Chunk exceeds file size: offset=" << chunk_offset
                                                                << " size=" << chunk_size
                                                                << " file_size=" << file_size);
             break;
         }
 
-        std::vector<uint8_t> chunk(chunk_size);
+        std::vector<uint8_t> chunk(static_cast<size_t>(chunk_size));
         f.seekg(static_cast<std::streamoff>(chunk_offset), std::ios::beg);
         f.read(reinterpret_cast<char *>(chunk.data()), static_cast<std::streamsize>(chunk_size));
         if (f.gcount() != static_cast<std::streamsize>(chunk_size)) {
@@ -341,6 +408,7 @@ std::optional<AacExtractResult> extract_from_mp4(const std::string &path) {
             offset += s;
         }
     }
+
     const auto t_samples = std::chrono::steady_clock::now();
 
     if (frames.size() != sizes.size()) {
@@ -350,6 +418,7 @@ std::optional<AacExtractResult> extract_from_mp4(const std::string &path) {
     AacExtractResult out;
     out.frames = std::move(frames);
     out.sizes = sizes;
+    out.chunk_sizes = chunk_plan;
     out.sample_rate = parsed.audio_timescale;
     Mp4aConfig cfg;
     cfg.sample_rate = parsed.audio_timescale;
@@ -365,6 +434,7 @@ std::optional<AacExtractResult> extract_from_mp4(const std::string &path) {
     out.stsc_payload = parsed.stsc;
     out.stsz_payload = parsed.stsz;
     out.stco_payload = parsed.stco;
+    out.co64_payload = parsed.co64;
     out.meta_payload = parsed.meta_payload;
     out.ilst_payload = parsed.ilst_payload;
     const auto t_done = std::chrono::steady_clock::now();

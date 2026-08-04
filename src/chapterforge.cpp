@@ -405,6 +405,10 @@ uint32_t read_u32_be(const std::vector<uint8_t> &buf, size_t off) {
            (static_cast<uint32_t>(buf[off + 2]) << 8) | (static_cast<uint32_t>(buf[off + 3]));
 }
 
+uint64_t read_u64_be(const std::vector<uint8_t> &buf, size_t off) {
+    return (static_cast<uint64_t>(read_u32_be(buf, off)) << 32) | read_u32_be(buf, off + 4);
+}
+
 uint16_t read_u16_be(const std::vector<uint8_t> &buf, size_t off) {
     return static_cast<uint16_t>((static_cast<uint16_t>(buf[off]) << 8) |
                                  static_cast<uint16_t>(buf[off + 1]));
@@ -424,7 +428,7 @@ std::optional<SamplePlan> build_sample_plan(const parser_detail::TrackParseResul
     SamplePlan plan;
     // stsz: fixed or per-sample sizes
     const auto &stsz = trk.stsz;
-    if (stsz.size() < 20) {
+    if (stsz.size() < 12) {
         return std::nullopt;
     }
     // stsz layout (payload only, size/type stripped):
@@ -446,19 +450,23 @@ std::optional<SamplePlan> build_sample_plan(const parser_detail::TrackParseResul
         plan.sizes.assign(sample_count, sample_size);
     }
 
-    // stco: chunk offsets
-    const auto &stco = trk.stco;
-    if (stco.size() < 16) {
+    // stco/co64: chunk offsets
+    const bool uses_co64 = !trk.co64.empty();
+    const auto &chunk_table = uses_co64 ? trk.co64 : trk.stco;
+    if (chunk_table.size() < 8) {
         return std::nullopt;
     }
-    uint32_t chunk_count = read_u32_be(stco, 4);
-    if (stco.size() < 8 + chunk_count * 4) {
+    uint32_t chunk_count = read_u32_be(chunk_table, 4);
+    const size_t offset_width = uses_co64 ? 8 : 4;
+    if (chunk_count > (chunk_table.size() - 8) / offset_width) {
         return std::nullopt;
     }
     std::vector<uint64_t> chunk_offsets;
     chunk_offsets.reserve(chunk_count);
     for (uint32_t i = 0; i < chunk_count; ++i) {
-        chunk_offsets.push_back(read_u32_be(stco, 8 + i * 4));
+        const size_t offset = 8 + static_cast<size_t>(i) * offset_width;
+        chunk_offsets.push_back(uses_co64 ? read_u64_be(chunk_table, offset)
+                                         : read_u32_be(chunk_table, offset));
     }
 
     // stsc: samples per chunk mapping

@@ -240,12 +240,18 @@ add_test(NAME parser_fallback_check COMMAND parser_fallback_check)
 set_tests_properties(parser_fallback_check PROPERTIES FIXTURES_REQUIRED assets)
 set_tests_properties(parser_fallback_check PROPERTIES LABELS "core")
 
-# Safety regression: refuse absurd atom sizes / overflows without crashing.
+# Safety regressions: reject malformed sizes and accept large media payloads without crashing.
 add_executable(parser_safety_check tests/parser_safety.cpp)
 target_link_libraries(parser_safety_check PRIVATE chapterforge)
 target_include_directories(parser_safety_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME parser_safety_check COMMAND parser_safety_check)
 set_tests_properties(parser_safety_check PROPERTIES LABELS "core")
+
+add_executable(aac_extractor_unit tests/aac_extractor_unit.cpp)
+target_link_libraries(aac_extractor_unit PRIVATE chapterforge)
+target_include_directories(aac_extractor_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME aac_extractor_unit COMMAND aac_extractor_unit)
+set_tests_properties(aac_extractor_unit PROPERTIES LABELS "unit")
 
 if(nlohmann_json_FOUND)
     add_executable(image_fixtures tests/image_fixtures.cpp)
