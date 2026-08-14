@@ -356,7 +356,26 @@ if(APPLE AND ENABLE_MACOS_FRAMEWORK)
     set(FRAMEWORK_VER_DIR ${FRAMEWORK_DIR}/Versions/A)
     set(FRAMEWORK_INFO_PLIST ${CMAKE_CURRENT_BINARY_DIR}/${FRAMEWORK_NAME}-Info.plist)
     # Ship all public headers (developers can opt into lower-level APIs).
-    file(GLOB FRAMEWORK_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp)
+    # Keep source headers portable, but stage framework-qualified sibling
+    # includes as required for public Apple framework headers.
+    file(GLOB FRAMEWORK_SOURCE_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp)
+    set(FRAMEWORK_STAGED_HEADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/framework_headers)
+    set(FRAMEWORK_HEADERS)
+    foreach(SOURCE_HEADER IN LISTS FRAMEWORK_SOURCE_HEADERS)
+        get_filename_component(HEADER_NAME ${SOURCE_HEADER} NAME)
+        set(STAGED_HEADER ${FRAMEWORK_STAGED_HEADER_DIR}/${HEADER_NAME})
+        add_custom_command(
+            OUTPUT ${STAGED_HEADER}
+            COMMAND ${CMAKE_COMMAND}
+                -DINPUT_HEADER=${SOURCE_HEADER}
+                -DOUTPUT_HEADER=${STAGED_HEADER}
+                -DFRAMEWORK_NAME=${FRAMEWORK_NAME}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/scripts/stage_framework_header.cmake
+            DEPENDS ${SOURCE_HEADER} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/stage_framework_header.cmake
+            VERBATIM
+        )
+        list(APPEND FRAMEWORK_HEADERS ${STAGED_HEADER})
+    endforeach()
 
     # Generate the plist at configure time. A multiline echo inside the custom target produces
     # invalid Makefiles because the generated recipe contains unindented lines.
