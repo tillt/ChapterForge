@@ -168,10 +168,30 @@ bool test_64_bit_chunk_offsets() {
     return ok;
 }
 
+bool test_chapter_image_descriptions() {
+    // SOF headers for 16x16 and 32x16 baseline samples, in a small-large-small run.
+    std::vector<uint8_t> small{0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 0, 16, 0, 16, 3,
+                               1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1};
+    auto large = small;
+    large[10] = 32;
+    auto table = build_image_stbl({{small, 0}, {large, 1000}, {small, 2000}}, 1000, 3000);
+    if (!check(table.atom != nullptr, "mixed sizes produce an image table")) return false;
+    bool ok = check(table.display_width == 16 && table.display_height == 16, "first image sets display size");
+    auto descriptions = table.atom->find("jpeg");
+    if (!check(descriptions.size() == 2, "one description per size")) return false;
+    ok &= check(descriptions[0]->payload.at(25) == 32 && descriptions[1]->payload.at(25) == 16,
+                "description widths match the JPEG frames");
+    std::vector<uint8_t> expected;
+    for (uint32_t field : {0, 3, 1, 1, 2, 2, 1, 1, 3, 1, 2}) write_u32(expected, field);
+    ok &= check(table.atom->find("stsc").at(0)->payload == expected, "each chunk selects its own JPEG description");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
     bool ok = true;
+    ok &= test_chapter_image_descriptions();
     ok &= test_build_audio_chunk_plan();
     ok &= test_derive_chunk_plan();
     ok &= test_encode_tx3g();

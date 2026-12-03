@@ -307,8 +307,9 @@ Status mux_file_to_m4a(const std::string &input_audio_path,
     if (!url_chapters.empty()) {
         extra_text_tracks.push_back({"Chapter URLs", url_chapters});
     }
+    std::string failure_reason;
     bool ok = write_mp4(output_path, *aac, text_chapters, image_chapters, cfg, metadata,
-                        fast_start, extra_text_tracks, ilst_ptr, meta_ptr);
+                        fast_start, extra_text_tracks, ilst_ptr, meta_ptr, &failure_reason);
     const auto t1 = std::chrono::steady_clock::now();
     const auto load_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(t_load - t0).count();
@@ -321,7 +322,8 @@ Status mux_file_to_m4a(const std::string &input_audio_path,
                                                                                 << " total="
                                                                                 << total_ms);
     if (!ok) {
-        return make_status(false, "Failed to write M4A to " + output_path);
+        return make_status(false, failure_reason.empty() ? "Failed to write M4A to " + output_path
+                                                       : std::move(failure_reason));
     }
     return make_status(true);
 }

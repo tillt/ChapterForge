@@ -263,7 +263,7 @@ These settings mirror Apple-authored “golden” files so that QuickTime, Music
 - Track references (`tref/chap`): audio track points only to the title text track and the image track (when present); the URL track is deliberately **not** referenced. This matches Apple-authored files and keeps QuickTime showing titles while Music.app shows thumbnails.
 - HREF propagation: every chapter URL is mirrored into the title track payload as well, which makes AVFoundation expose it in `extraAttributes[HREF]`.
 - Timescales: text/url/image tracks use 1000 Hz; audio timescale is preserved from the source. Track IDs may differ; structure/flags/handlers remain.
-- Chapter images: the video track dimensions come from the first JPEG; keep all chapter images the same size (and yuvj420p) so every frame displays in QuickTime/Music. Dimension mismatches emit a mux-time warning and may hide later frames.
+- Chapter images: the first image supplies the display dimensions. A separate JPEG sample description for each distinct size lets players switch between covers at their original dimensions.
 
 #### Chapter track reference (titles, URLs, images)
 
@@ -311,7 +311,7 @@ trak (images)
 
 #### image as MJPEG sample entry
 
-- Every sample is sync-marked (`stss`), timescale 1000. Use baseline JPEG **yuvj420p**; 4:4:4 art can blank thumbnails in QuickTime/Music. If you supply art, re-encode with:
+- Every sample is sync-marked (`stss`), timescale 1000. ChapterForge requires 8-bit baseline sequential JPEG (SOF0) with three-component **4:2:0** sampling for new chapter images. The CLI and the C++ `Status.message` identify the image by its one-based position and start time when its profile fails validation. Progressive JPEGs (SOF2) can decode as still images while failing in Apple’s timed-image decoder. A C++ caller that must preserve an existing progressive chapter byte for byte can explicitly set `preserve_embedded_encoding` on that sample. ChapterForge logs its profile and position during the copy. If you supply art, re-encode with:
   ```bash
   ffmpeg -y -i your_art.jpg -pix_fmt yuvj420p your_art_420.jpg
   ```

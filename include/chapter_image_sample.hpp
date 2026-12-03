@@ -14,6 +14,9 @@
 /// @ingroup api
 /// Represents a chapter image sample (JPEG payload and start time).
 struct ChapterImageSample {
-    std::vector<uint8_t> data;  ///< Raw JPEG bytes (must be YUVJ420)
+    std::vector<uint8_t> data;  ///< 8-bit baseline sequential 4:2:0 JPEG bytes
     uint32_t start_ms = 0;      ///< Absolute start time in ms
+    /// Allow a byte-for-byte copy of an existing progressive chapter on a metadata-only edit.
+    /// The writer reports a compatibility warning. Newly authored artwork uses the default.
+    bool preserve_embedded_encoding = false;
 };

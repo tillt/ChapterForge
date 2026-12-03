@@ -10,15 +10,7 @@
 
 #include "mp4_atoms.hpp"
 
-std::unique_ptr<Atom> build_stsd_jpeg(uint16_t width, uint16_t height) {
-    auto stsd = Atom::create("stsd");
-    auto &p = stsd->payload;
-
-    write_u8(p, 0);
-    write_u24(p, 0);
-
-    write_u32(p, 1);  // one sample entry
-
+std::unique_ptr<Atom> build_jpeg_sample_entry(uint16_t width, uint16_t height) {
     // jpeg sample entry.
     auto jpeg = Atom::create("jpeg");
     auto &q = jpeg->payload;
@@ -59,6 +51,5 @@ std::unique_ptr<Atom> build_stsd_jpeg(uint16_t width, uint16_t height) {
     write_u16(q, 24);  // depth
     write_u16(q, -1);  // color table = no color table
 
-    stsd->add(std::move(jpeg));
-    return stsd;
+    return jpeg;
 }

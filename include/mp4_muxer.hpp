@@ -31,7 +31,8 @@ bool write_mp4(const std::string &path, const AacExtractResult &aac,
                const std::vector<std::pair<std::string, std::vector<ChapterTextSample>>>
                    &extra_text_tracks = {},
                const std::vector<uint8_t> *ilst_payload = nullptr,
-               const std::vector<uint8_t> *meta_payload = nullptr);
+               const std::vector<uint8_t> *meta_payload = nullptr,
+               std::string *failure_reason = nullptr);
 
 #ifdef CHAPTERFORGE_TESTING
 namespace chapterforge::testing {
