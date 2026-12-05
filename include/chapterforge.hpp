@@ -89,7 +89,7 @@ Status mux_file_to_m4a(const std::string &input_audio_path,
  * @param input_audio_path Path to AAC (ADTS) or MP4/M4A containing AAC.
  * @param text_chapters Chapter titles (text/start_ms; href optional).
  * @param url_chapters Optional URL track (href/text per sample); leave empty to omit.
- * @param image_chapters Optional JPEG data per chapter; leave empty to omit.
+ * @param image_chapters Optional 8-bit baseline sequential 4:2:0 JPEGs. Invalid samples are identified by image number and start time in Status.message.
  * @param metadata Top-level metadata; reused from input ilst if empty.
  * @param output_path Destination .m4a file.
  * @param fast_start When true, places moov ahead of mdat.

@@ -12,7 +12,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <random>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -24,7 +26,6 @@
 #include "chapter_timing.hpp"
 #include "logging.hpp"
 #include "mdat_writer.hpp"
-#include "jpeg_info.hpp"
 #include "metadata_set.hpp"
 #include "chapterforge_version.hpp"
 #include "meta_builder.hpp"
@@ -42,13 +43,33 @@ namespace {
 
 constexpr uint32_t kAacSamplesPerFrame = 1024;     // AAC LC = 1024 PCM samples/frame
 constexpr uint32_t kChapterTimescale = 1000;       // ms resolution for text/image tracks
-// Fallback when a JPEG carries no decodable size: mirror the 1280x720 track dimensions
-// seen in the Apple-authored “golden” samples to keep player expectations aligned.
-constexpr uint16_t kDefaultImageWidth = 1280;
-constexpr uint16_t kDefaultImageHeight = 720;
 constexpr uint32_t kDefaultAudioChunk = 21;        // chunk size used for derived plans
 constexpr uint32_t kStscHeaderSize = 8;
 constexpr uint32_t kStscEntrySize = 12;
+
+// Claim a sibling directory atomically so concurrent writers never share a staged file.
+struct OutputStagingDirectory {
+    std::filesystem::path path;
+
+    bool create(const std::filesystem::path &destination, std::error_code &error) {
+        std::random_device random;
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            auto candidate = destination.parent_path() / (".chapterforge-" + std::to_string(random()));
+            if (std::filesystem::create_directory(candidate, error)) {
+                path = std::move(candidate);
+                return true;
+            }
+            if (error && error != std::errc::file_exists) return false;
+        }
+        error = std::make_error_code(std::errc::file_exists);
+        return false;
+    }
+
+    ~OutputStagingDirectory() {
+        std::error_code ignored;
+        if (!path.empty()) std::filesystem::remove_all(path, ignored);
+    }
+};
 
 }  // namespace
 
@@ -292,50 +313,6 @@ static DurationInfo compute_durations(const AacExtractResult &aac, Mp4aConfig &a
     return info;
 }
 
-static bool first_image_dimensions_and_check(const std::vector<std::vector<uint8_t>> &image_samples,
-                                             uint16_t &image_width, uint16_t &image_height) {
-    if (image_samples.empty()) {
-        return true;
-    }
-    uint16_t w = 0, h = 0;
-    bool is_yuv420 = false;
-    if (!parse_jpeg_info(image_samples.front(), w, h, is_yuv420) || w == 0 || h == 0) {
-        CH_LOG("error", "failed to parse JPEG header for chapter image 0; ensure valid JPEG");
-        return false;
-    }
-    image_width = w;
-    image_height = h;
-    if (!is_yuv420) {
-        CH_LOG("error", "chapter image is not 4:2:0 (yuvj420p); re-encode with -pix_fmt yuvj420p");
-        return false;
-    }
-    CH_LOG("debug", "chapter image subsampling OK (yuv420)");
-    return true;
-}
-
-static bool validate_additional_images(const std::vector<std::vector<uint8_t>> &image_samples,
-                                       uint16_t image_width, uint16_t image_height) {
-    for (size_t i = 1; i < image_samples.size(); ++i) {
-        uint16_t wi = 0, hi = 0;
-        bool dummy_yuv = false;
-        if (parse_jpeg_info(image_samples[i], wi, hi, dummy_yuv) && wi > 0 && hi > 0) {
-            if (wi != image_width || hi != image_height) {
-                CH_LOG("warn", "chapter image " << i << " has dimensions " << wi << "x" << hi
-                                                << " differing from first image " << image_width
-                                                << "x" << image_height
-                                                << "; Apple players may only display the first");
-                break;  // warn once
-            }
-            if (!dummy_yuv) {
-                CH_LOG("error",
-                       "chapter image " << i << " is not 4:2:0 (yuvj420p); re-encode the JPEGs");
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
 static ChunkPlans build_chunk_plans(const AacExtractResult &aac, uint32_t audio_sample_count,
                                     const PreparedTextTracks &texts,
                                     const std::vector<std::vector<uint8_t>> &image_samples) {
@@ -425,7 +402,7 @@ bool write_mp4(const std::string &output_path, const AacExtractResult &aac,
                const std::vector<std::pair<std::string, std::vector<ChapterTextSample>>>
                    &extra_text_tracks,
                const std::vector<uint8_t> *ilst_payload,
-               const std::vector<uint8_t> *meta_payload) {
+               const std::vector<uint8_t> *meta_payload, std::string *failure_reason) {
     CH_LOG("debug", "write_mp4 begin output=" << output_path << " audio_frames=" << aac.frames.size()
                                               << " titles=" << text_chapters.size()
                                              << " images=" << image_chapters.size()
@@ -439,24 +416,11 @@ bool write_mp4(const std::string &output_path, const AacExtractResult &aac,
     auto t_start = now();
 
     log_inputs(metadata, text_chapters, extra_text_tracks, image_chapters);
-    //
-    // 0) open file.
-    //
-    std::ofstream out(output_path, std::ios::binary);
-    if (!out.is_open()) {
-        CH_LOG("error", "Failed to open output for write: " << output_path);
-        return false;
-    }
-
-    //
-    // Write ftyp (once at head)
-    //
     static const uint8_t ftyp_box[] = {0x00, 0x00, 0x00, 0x24, 'f',  't',  'y',  'p', 'M',
                                        '4',  'V',  ' ',  0x00, 0x00, 0x00, 0x01, 'm', 'p',
                                        '4',  '2',  'i',  's',  'o',  'm',  'M',  '4', 'A',
                                        ' ',  'M',  '4',  'V',  ' ',  'd',  'b',  'y', '1'};
     const uint32_t ftyp_size = sizeof(ftyp_box);
-    out.write(reinterpret_cast<const char *>(ftyp_box), sizeof(ftyp_box));
 
     const uint32_t audio_sample_count = (uint32_t)aac.frames.size();
     if (audio_sample_count == 0) {
@@ -528,18 +492,7 @@ bool write_mp4(const std::string &output_path, const AacExtractResult &aac,
                                            << " text=" << all_text_chunk_plans.size()
                                            << " image=" << chunk_plans.image.size());
 
-    // Compute image width/height from the first JPEG when available to match encoded size.
-    uint16_t image_width = kDefaultImageWidth;
-    uint16_t image_height = kDefaultImageHeight;
     bool has_image_track = !image_samples.empty();
-    if (has_image_track) {
-        if (!first_image_dimensions_and_check(image_samples, image_width, image_height)) {
-            return false;
-        }
-        if (!validate_additional_images(image_samples, image_width, image_height)) {
-            return false;
-        }
-    }
     auto t_prep_end = now();
 
     // Pre-build stbls (needed for both fast-start and normal paths)
@@ -561,10 +514,10 @@ bool write_mp4(const std::string &output_path, const AacExtractResult &aac,
     auto stbl_text = build_text_stbl(prepared_text.primary_meta, kChapterTimescale,
                                      chunk_plans.text[0], durations.audio_duration_ms);
 
-    std::unique_ptr<Atom> stbl_image;
+    ImageSampleTable image_table;
     if (has_image_track) {
-        stbl_image = build_image_stbl(image_chapters, kChapterTimescale, image_width, image_height,
-                                      chunk_plans.image, durations.audio_duration_ms);
+        image_table = build_image_stbl(image_chapters, kChapterTimescale, durations.audio_duration_ms, failure_reason);
+        if (!image_table.atom) return false;
     }
     auto t_stbl_end = now();
 
@@ -618,7 +571,8 @@ bool write_mp4(const std::string &output_path, const AacExtractResult &aac,
     if (has_image_track) {
         trak_image =
             build_trak_image(IMAGE_TRACK_ID, kChapterTimescale, durations.image_duration_ts,
-                             std::move(stbl_image), image_width, image_height, tkhd_image_duration);
+                             std::move(image_table.atom), image_table.display_width,
+                             image_table.display_height, tkhd_image_duration);
     }
     auto t_tracks_end = now();
 
@@ -660,49 +614,71 @@ bool write_mp4(const std::string &output_path, const AacExtractResult &aac,
     auto t_layout_end = t_moov_end;
     auto t_write_end = t_moov_end;
 
-    if (fast_start) {
-        // Moov before mdat: compute offsets assuming mdat follows immediately after moov.
-        // This fast-start layout mirrors the golden file and keeps Apple players happy;
-        // other valid layouts have shown sporadic playback regressions despite being
-        // spec-compliant.
-        uint64_t payload_start =
-            static_cast<uint64_t>(ftyp_size) + moov->size() + media_header_bytes;
-        MdatOffsets mdat_offs =
-            compute_mdat_offsets(payload_start, audio_samples, all_text_samples, image_samples,
-                                 chunk_plans.audio, all_text_chunk_plans, chunk_plans.image);
-        patch_all_stco(moov.get(), mdat_offs, true);
-        t_layout_end = now();
-
-        // write moov, then mdat.
-        moov->write(out);
-        write_mdat(out, audio_samples, all_text_samples, image_samples, chunk_plans.audio,
-                   all_text_chunk_plans, chunk_plans.image);
-        t_write_end = now();
-    } else {
-        // Write mdat first and capture offsets.
-        MdatOffsets mdat_offs = write_mdat(out, audio_samples, all_text_samples, image_samples,
-                                           chunk_plans.audio, all_text_chunk_plans,
-                                           chunk_plans.image);
-
-        // Patch STCO in moov using the actual offsets from written mdat.
-        // If we reused the source audio stco, skip patching it.
-        patch_all_stco(moov.get(), mdat_offs, true);
-        t_layout_end = now();
-
-        // Optional leading free box before moov (padding). Size/placement mirrors the golden sample
-        // to avoid surprising atom ordering sensitivities.
-        {
-            auto free = Atom::create("free");
-            free->payload.resize(1024, 0);
-            free->fix_size_recursive();
-            free->write(out);
-        }
-
-        // Write moov at end of file.
-        moov->fix_size_recursive();
-        moov->write(out);
-        t_write_end = now();
+    auto fail_write = [&](const std::string &message) {
+        if (failure_reason) *failure_reason = message;
+        CH_LOG("error", message);
+        return false;
+    };
+    OutputStagingDirectory staging;
+    std::error_code error;
+    if (!staging.create(output_path, error)) {
+        return fail_write("Failed to stage output beside " + output_path + ": " + error.message());
     }
+    auto staged_output = staging.path / "output.m4a";
+    std::ofstream out(staged_output, std::ios::binary);
+    if (!out) return fail_write("Failed to open staged output for " + output_path);
+    out.write(reinterpret_cast<const char *>(ftyp_box), sizeof(ftyp_box));
+    try {
+        if (fast_start) {
+            // Moov before mdat: compute offsets assuming mdat follows immediately after moov.
+            // This fast-start layout mirrors the golden file and keeps Apple players happy;
+            // other valid layouts have shown sporadic playback regressions despite being
+            // spec-compliant.
+            uint64_t payload_start =
+                static_cast<uint64_t>(ftyp_size) + moov->size() + media_header_bytes;
+            MdatOffsets mdat_offs =
+                compute_mdat_offsets(payload_start, audio_samples, all_text_samples, image_samples,
+                                     chunk_plans.audio, all_text_chunk_plans, chunk_plans.image);
+            patch_all_stco(moov.get(), mdat_offs, true);
+            t_layout_end = now();
+
+            // write moov, then mdat.
+            moov->write(out);
+            write_mdat(out, audio_samples, all_text_samples, image_samples, chunk_plans.audio,
+                       all_text_chunk_plans, chunk_plans.image);
+            t_write_end = now();
+        } else {
+            // Write mdat first and capture offsets.
+            MdatOffsets mdat_offs = write_mdat(out, audio_samples, all_text_samples, image_samples,
+                                               chunk_plans.audio, all_text_chunk_plans,
+                                               chunk_plans.image);
+
+            // Patch STCO in moov using the actual offsets from written mdat.
+            // If we reused the source audio stco, skip patching it.
+            patch_all_stco(moov.get(), mdat_offs, true);
+            t_layout_end = now();
+
+            // Optional leading free box before moov (padding). Size/placement mirrors the golden sample
+            // to avoid surprising atom ordering sensitivities.
+            {
+                auto free = Atom::create("free");
+                free->payload.resize(1024, 0);
+                free->fix_size_recursive();
+                free->write(out);
+            }
+
+            // Write moov at end of file.
+            moov->fix_size_recursive();
+            moov->write(out);
+            t_write_end = now();
+        }
+    } catch (const std::exception &exception) {
+        return fail_write("Failed to write media for " + output_path + ": " + exception.what());
+    }
+    out.close();
+    if (!out) return fail_write("Failed to finish writing " + output_path);
+    std::filesystem::rename(staged_output, output_path, error);
+    if (error) return fail_write("Failed to publish " + output_path + ": " + error.message());
 
     auto ms = [](auto a, auto b) {
         return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();

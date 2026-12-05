@@ -106,6 +106,37 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    // A JPEG that decodes as a still can fail as a timed sample. Reject it in
+    // either position and keep the last published output intact.
+    auto progressive = load_file((std::filesystem::path(cover).parent_path() / "progressive_420.jpg").string());
+    if (progressive.empty()) return 1;
+    auto published = load_file(out_img);
+    for (size_t index = 0; index < images.size(); ++index) {
+        auto invalid = images;
+        invalid[index].data = progressive;
+        auto rejected = mux_file_to_m4a(input, titles, invalid, meta, out_img, true);
+        std::string location = "Chapter image " + std::to_string(index + 1) + " at " +
+                               std::to_string(invalid[index].start_ms) + " ms";
+        if (rejected.ok || rejected.message.find(location) == std::string::npos ||
+            rejected.message.find("progressive JPEG (SOF2)") == std::string::npos ||
+            rejected.message.find("baseline sequential JPEG (SOF0), 4:2:0") == std::string::npos ||
+            load_file(out_img) != published) {
+            std::cerr << "Missing or destructive JPEG rejection: " << rejected.message << "\n";
+            return 1;
+        }
+    }
+
+    auto legacy = images;
+    legacy.back().data = progressive;
+    legacy.back().preserve_embedded_encoding = true;
+    std::string copied = (std::filesystem::path(out_dir) / "legacy_copy.m4a").string();
+    auto with_cover = meta;
+    with_cover.cover = progressive;  // Top-level still artwork has no timed-image constraint.
+    if (!mux_file_to_m4a(input, titles, legacy, with_cover, copied).ok) return 1;
+    auto reread = read_m4a(copied);
+    if (!reread.status.ok || reread.images.size() != legacy.size() ||
+        reread.images.back().data != progressive || reread.metadata.cover != progressive) return 1;
+
     // 4) Titles + URLs + images, metadata empty (ilst reuse).
     std::string out_url_img =
         (std::filesystem::path(out_dir) / "overload_url_img.m4a").string();

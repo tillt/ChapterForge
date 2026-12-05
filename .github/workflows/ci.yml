@@ -41,7 +41,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -o Acquire::Retries=5
-          sudo apt-get install -o Acquire::Retries=5 -y xxd gpac vim-common nlohmann-json3-dev unzip doxygen
+          sudo apt-get install -o Acquire::Retries=5 -y xxd vim-common nlohmann-json3-dev unzip doxygen
           sudo apt-get install -o Acquire::Retries=5 -y atomicparsley || true
           # Prefer distro bento4; fall back to upstream binaries if missing.
           if ! sudo apt-get install -y bento4; then

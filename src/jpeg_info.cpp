@@ -8,62 +8,53 @@
 
 #include "jpeg_info.hpp"
 
-// Minimal JPEG dimension parser (SOF0/1/2/3/5/6/7/9/10/11/12/13/14/15)
-bool parse_jpeg_info(const std::vector<uint8_t> &data, uint16_t &width, uint16_t &height,
-                     bool &is_yuv420) {
-    if (data.size() < 10 || data[0] != 0xFF || data[1] != 0xD8) {
-        return false;  // not a JPEG SOI
-    }
-
+std::optional<JpegFrameInfo> inspect_jpeg_frame(std::span<const uint8_t> data) {
+    if (data.size() < 4 || data[0] != 0xff || data[1] != 0xd8) return std::nullopt;
     size_t i = 2;
     while (i + 3 < data.size()) {
-        if (data[i] != 0xFF) {
+        if (data[i] != 0xff || data[i + 1] == 0xff) {
             ++i;
             continue;
         }
         uint8_t marker = data[i + 1];
-        // Skip padding FFs.
-        if (marker == 0xFF) {
-            ++i;
-            continue;
+        if (marker == 0xd9 || marker == 0xda) break;  // EOI or SOS
+        uint16_t length = (uint16_t(data[i + 2]) << 8) | data[i + 3];
+        if (length < 2 || length > data.size() - i - 2) break;
+        bool is_sof = marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 &&
+                      marker != 0xc8 && marker != 0xcc;
+        if (is_sof) {
+            if (length < 8) break;
+            uint8_t components = data[i + 9];
+            if (components == 0 || length != 8 + 3 * components) break;
+            uint16_t height = (uint16_t(data[i + 5]) << 8) | data[i + 6];
+            uint16_t width = (uint16_t(data[i + 7]) << 8) | data[i + 8];
+            if (width == 0 || height == 0) break;
+            bool yuv420 = components == 3 && data[i + 11] == 0x22 &&
+                          data[i + 14] == 0x11 && data[i + 17] == 0x11;
+            return JpegFrameInfo{width, height, marker, data[i + 4], yuv420};
         }
-
-        // EOI or SOS ends the searchable header section.
-        if (marker == 0xD9 || marker == 0xDA) {
-            break;
-        }
-
-        uint16_t seg_len = (static_cast<uint16_t>(data[i + 2]) << 8) | data[i + 3];
-        if (seg_len < 2 || i + 2 + seg_len > data.size()) {
-            break;
-        }
-
-        bool is_sof = (marker >= 0xC0 && marker <= 0xC3) || (marker >= 0xC5 && marker <= 0xC7) ||
-                      (marker >= 0xC9 && marker <= 0xCB) || (marker >= 0xCD && marker <= 0xCF);
-        if (is_sof && seg_len >= 7) {
-            height = (static_cast<uint16_t>(data[i + 5]) << 8) | data[i + 6];
-            width = (static_cast<uint16_t>(data[i + 7]) << 8) | data[i + 8];
-            is_yuv420 = false;
-            // Subsampling factors live in component tables that follow; expect 3 components.
-            if (seg_len >= 2 + 6 + 3 * 3) {
-                uint8_t comps = data[i + 9];
-                if (comps == 3) {
-                    uint8_t hv1 = data[i + 11];
-                    uint8_t hv2 = data[i + 14];
-                    uint8_t hv3 = data[i + 17];
-                    uint8_t h1 = hv1 >> 4, v1 = hv1 & 0x0F;
-                    uint8_t h2 = hv2 >> 4, v2 = hv2 & 0x0F;
-                    uint8_t h3 = hv3 >> 4, v3 = hv3 & 0x0F;
-                    if (h1 == 2 && v1 == 2 && h2 == 1 && v2 == 1 && h3 == 1 && v3 == 1) {
-                        is_yuv420 = true;
-                    }
-                }
-            }
-            return true;
-        }
-
-        i += 2 + seg_len;
+        i += 2 + length;
     }
-    return false;
+    return std::nullopt;
 }
 
+std::string chapter_jpeg_problem(const std::optional<JpegFrameInfo> &frame) {
+    if (!frame) return "invalid JPEG frame header or dimensions";
+    if (frame->is_baseline_420()) return {};
+    std::string mode;
+    if (frame->sof_marker == 0xc2) mode = "progressive JPEG (SOF2)";
+    else if (frame->sof_marker == 0xc0) mode = "baseline JPEG (SOF0)";
+    else mode = "JPEG SOF" + std::to_string(frame->sof_marker - 0xc0);
+    return mode + ", " + std::to_string(frame->precision) + "-bit, " +
+           (frame->is_yuv420 ? "4:2:0" : "other than three-component 4:2:0");
+}
+
+bool parse_jpeg_info(const std::vector<uint8_t> &data, uint16_t &width, uint16_t &height,
+                     bool &is_yuv420) {
+    auto frame = inspect_jpeg_frame(data);
+    if (!frame) return false;
+    width = frame->width;
+    height = frame->height;
+    is_yuv420 = frame->is_yuv420;
+    return true;
+}

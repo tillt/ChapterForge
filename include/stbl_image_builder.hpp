@@ -14,7 +14,12 @@
 #include "chapter_image_sample.hpp"
 #include "mp4_atoms.hpp"
 
-std::unique_ptr<Atom> build_image_stbl(const std::vector<ChapterImageSample> &samples,
-                                       uint32_t track_timescale, uint16_t width, uint16_t height,
-                                       const std::vector<uint32_t> &chunk_plan,
-                                       uint32_t total_ms = 0);
+struct ImageSampleTable {
+    uint16_t display_width = 0;
+    uint16_t display_height = 0;
+    std::unique_ptr<Atom> atom;
+};
+
+ImageSampleTable build_image_stbl(const std::vector<ChapterImageSample> &samples,
+                                  uint32_t track_timescale, uint32_t total_ms,
+                                  std::string *failure_reason = nullptr);

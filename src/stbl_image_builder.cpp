@@ -8,7 +8,11 @@
 
 #include "stbl_image_builder.hpp"
 
+#include <map>
+
 #include "chapter_timing.hpp"
+#include "jpeg_info.hpp"
+#include "logging.hpp"
 #include "jpeg_entry_builder.hpp"
 
 // stts (same logic as text track)
@@ -45,44 +49,25 @@ static std::unique_ptr<Atom> build_stss_img(uint32_t sample_count) {
     return stss;
 }
 
-// stsc: 1 sample per chunk.
-static std::unique_ptr<Atom> build_stsc_img(const std::vector<uint32_t> &chunk_plan) {
+// One image per chunk. A new run selects the description for the next dimensions.
+using ImageSize = std::pair<uint16_t, uint16_t>;
+using DescriptionIndices = std::map<ImageSize, uint32_t, std::greater<>>;
+
+static std::unique_ptr<Atom> build_stsc_img(const std::vector<ImageSize> &sizes,
+                                            const DescriptionIndices &indices) {
     auto stsc = Atom::create("stsc");
-    auto &p = stsc->payload;
-
-    write_u8(p, 0);
-    write_u24(p, 0);
-    if (chunk_plan.empty()) {
-        write_u32(p, 1);
-        write_u32(p, 1);
-        write_u32(p, 1);
-        write_u32(p, 1);
-        return stsc;
+    write_u32(stsc->payload, 0);
+    uint32_t count = 0;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (i == 0 || sizes[i] != sizes[i - 1]) ++count;
     }
-
-    // Build run-length entries for changes in samples_per_chunk.
-    struct Entry {
-        uint32_t first_chunk;
-        uint32_t samples_per_chunk;
-    };
-    std::vector<Entry> entries;
-    uint32_t chunk_index = 1;
-    uint32_t current = chunk_plan.front();
-    entries.push_back({chunk_index, current});
-    for (size_t i = 1; i < chunk_plan.size(); ++i) {
-        if (chunk_plan[i] != current) {
-            current = chunk_plan[i];
-            entries.push_back({static_cast<uint32_t>(i + 1), current});
-        }
+    write_u32(stsc->payload, count);
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (i != 0 && sizes[i] == sizes[i - 1]) continue;
+        write_u32(stsc->payload, static_cast<uint32_t>(i + 1));
+        write_u32(stsc->payload, 1);
+        write_u32(stsc->payload, indices.at(sizes[i]));
     }
-
-    write_u32(p, static_cast<uint32_t>(entries.size()));
-    for (auto &e : entries) {
-        write_u32(p, e.first_chunk);
-        write_u32(p, e.samples_per_chunk);
-        write_u32(p, 1);  // sample_desc_index
-    }
-
     return stsc;
 }
 
@@ -120,21 +105,44 @@ static std::unique_ptr<Atom> build_stco_img(uint32_t count) {
     return stco;
 }
 
-// Build image stbl (jpeg sample entry + timing + chunk tables).
-std::unique_ptr<Atom> build_image_stbl(const std::vector<ChapterImageSample> &samples,
-                                       uint32_t track_timescale, uint16_t width, uint16_t height,
-                                       const std::vector<uint32_t> &chunk_plan,
-                                       uint32_t total_ms) {
+ImageSampleTable build_image_stbl(const std::vector<ChapterImageSample> &samples,
+                                  uint32_t track_timescale, uint32_t total_ms, std::string *failure_reason) {
+    if (samples.empty()) return {};
+    std::vector<ImageSize> sizes;
+    DescriptionIndices indices;
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const auto &image = samples[i];
+        auto frame = inspect_jpeg_frame(image.data);
+        std::string problem = chapter_jpeg_problem(frame);
+        if (!problem.empty()) {
+            std::string message = "Chapter image " + std::to_string(i + 1) + " at " +
+                std::to_string(image.start_ms) + " ms uses " + problem +
+                ". Timed artwork requires an 8-bit baseline sequential JPEG (SOF0), 4:2:0.";
+            if (image.preserve_embedded_encoding && frame && frame->is_progressive_420()) {
+                CH_LOG("warn", message << " Preserving the existing chapter image.");
+            } else {
+                if (failure_reason) *failure_reason = message;
+                CH_LOG("error", message);
+                return {};
+            }
+        }
+        sizes.emplace_back(frame->width, frame->height);
+        indices.try_emplace(sizes.back(), 0);
+    }
+    auto stsd = Atom::create("stsd");
+    write_u32(stsd->payload, 0);
+    write_u32(stsd->payload, static_cast<uint32_t>(indices.size()));
+    uint32_t next_index = 1;
+    for (auto &[size, index] : indices) {
+        index = next_index++;
+        stsd->add(build_jpeg_sample_entry(size.first, size.second));
+    }
     auto stbl = Atom::create("stbl");
-
-    stbl->add(build_stsd_jpeg(width, height));  // sample entry with display size
+    stbl->add(std::move(stsd));
     stbl->add(build_stts_img(samples, track_timescale, total_ms));
     stbl->add(build_stss_img(static_cast<uint32_t>(samples.size())));
-    stbl->add(build_stsc_img(chunk_plan));
+    stbl->add(build_stsc_img(sizes, indices));
     stbl->add(build_stsz_img(samples));
-    uint32_t chunk_count = chunk_plan.empty() ? static_cast<uint32_t>(samples.size())
-                                              : static_cast<uint32_t>(chunk_plan.size());
-    stbl->add(build_stco_img(chunk_count));
-
-    return stbl;
+    stbl->add(build_stco_img(static_cast<uint32_t>(samples.size())));
+    return {sizes.front().first, sizes.front().second, std::move(stbl)};
 }
